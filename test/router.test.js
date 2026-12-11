@@ -148,3 +148,61 @@ test("robots.txt disallows everything without touching the origin", async () => 
   assert.equal(await res.text(), "User-agent: *\nDisallow: /\n");
   assert.equal(calls.length, 0);
 });
+
+const fast = { ...env, RETRY_DELAYS_MS: [0, 0] };
+const slowDown = () => new Response("<Error><Code>SlowDown</Code></Error>", { status: 503 });
+
+test("a 503 SlowDown from the storage is retried", async () => {
+  let n = 0;
+  const { res, calls } = await withFetch(
+    () => (++n < 3 ? slowDown() : new Response("x", { status: 200 })),
+    () => worker.fetch(new Request("https://images.openimages.cloud/debian-13/13-1/MANIFEST.json"), fast, {}),
+  );
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 3);
+});
+
+test("a storage still rate-limited after the retries answers 503 with retry-after", async () => {
+  const { res, calls } = await withFetch(
+    slowDown,
+    () => worker.fetch(new Request("https://images.openimages.cloud/debian-13/13-1/MANIFEST.json"), fast, {}),
+  );
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("retry-after"), "5");
+  assert.equal(calls.length, 3);
+});
+
+test("latest/ answers 503, not 404, when latest.json cannot be read", async () => {
+  const { res, calls } = await withFetch(
+    slowDown,
+    () => worker.fetch(new Request("https://images.openimages.cloud/debian-13/latest/MANIFEST.json"), fast, {}),
+  );
+  assert.equal(res.status, 503);
+  assert.ok(calls.every((u) => u.endsWith("/latest.json")), "no fallback to the physical latest/ directory");
+});
+
+test("latest/ resolves through latest.json after a SlowDown", async () => {
+  let n = 0;
+  const { res, calls } = await withFetch(
+    (req) => {
+      const u = typeof req === "string" ? req : req.url;
+      if (u.endsWith("/latest.json")) return ++n < 2 ? slowDown() : new Response('{"version":"13-2"}', { status: 200 });
+      return new Response("x", { status: 200 });
+    },
+    () => worker.fetch(new Request("https://images.openimages.cloud/debian-13/latest/MANIFEST.json"), fast, {}),
+  );
+  assert.equal(res.status, 200);
+  assert.equal(calls.at(-1), "https://s3.example/t:debian-13/13-2/MANIFEST.json");
+});
+
+test("a bucket without latest.json still falls back to the physical latest/ directory", async () => {
+  const { res, calls } = await withFetch(
+    (req) => {
+      const u = typeof req === "string" ? req : req.url;
+      return u.endsWith("/latest.json") ? new Response("", { status: 403 }) : new Response("x", { status: 200 });
+    },
+    () => worker.fetch(new Request("https://images.openimages.cloud/debian-13/latest/MANIFEST.json"), fast, {}),
+  );
+  assert.equal(res.status, 200);
+  assert.equal(calls.at(-1), "https://s3.example/t:debian-13/latest/MANIFEST.json");
+});

@@ -33,6 +33,13 @@ import { HOOK_PATH, handleCatalogHook } from "./hooks.js";
 import { STATS_PATH, handleStats, recordDownload, rollup, shouldCount } from "./stats.js";
 
 const TEXT = { "content-type": "text/plain; charset=utf-8" };
+// Still rate-limited after the retries: a temporary answer clients (curl --retry, oic-sync)
+// know to retry, never a 404 that reads as "this image does not exist".
+const STORAGE_BUSY = () =>
+  new Response("Storage busy, retry shortly\n", {
+    status: 503,
+    headers: { ...TEXT, "retry-after": "5", "cache-control": "no-store" },
+  });
 const NOT_FOUND = () => new Response("Not found", { status: 404, headers: TEXT });
 
 // Request headers forwarded to the origin (download resume, revalidation).
@@ -58,13 +65,44 @@ const LATEST_TTL = 300;
 const LATEST_POINTER = "latest.json";
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
 
-/** Current version of a bucket from its latest.json, or null (missing, unreadable, invalid). */
-export async function latestVersion(env, bucketName) {
+// The storage rate-limits reads (Ceph RGW token bucket) and answers 503 SlowDown while a
+// burst lasts (catalog audit, several releases at once). A short retry rides most of them out.
+const RETRY_DELAYS_MS = [250, 750];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** fetch() that retries a 503 (SlowDown) or a network error, then returns the last answer. */
+export async function originFetch(url, init, delays = RETRY_DELAYS_MS) {
+  for (let i = 0; ; i++) {
+    try {
+      const res = await fetch(url, init);
+      if (res.status !== 503 || i >= delays.length) return res;
+    } catch (err) {
+      if (i >= delays.length) throw err;
+    }
+    await sleep(delays[i]);
+  }
+}
+
+/** Thrown when latest.json cannot be read because the storage keeps failing (5xx). */
+export class PointerUnavailable extends Error {}
+
+/**
+ * Current version of a bucket from its latest.json, or null when the bucket has no valid
+ * pointer (missing or invalid). Throws PointerUnavailable when the storage fails: the
+ * caller must not fall back to the physical latest/ directory then, it would answer 404.
+ */
+export async function latestVersion(env, bucketName, delays = RETRY_DELAYS_MS) {
   const url = `${env.S3_ORIGIN.replace(/\/+$/, "")}/${env.S3_TENANT}:${bucketName}/${LATEST_POINTER}`;
+  let res;
   try {
     // Never cached: the pointer must move as soon as a release is published.
-    const res = await fetch(url, { cf: { cacheTtlByStatus: { "100-599": -1 } } });
-    if (!res.ok) return null;
+    res = await originFetch(url, { cf: { cacheTtlByStatus: { "100-599": -1 } } }, delays);
+  } catch {
+    throw new PointerUnavailable(bucketName);
+  }
+  if (res.status >= 500) throw new PointerUnavailable(bucketName);
+  if (!res.ok) return null;
+  try {
     const version = (await res.json())?.version;
     return typeof version === "string" && VERSION_RE.test(version) ? version : null;
   } catch {
@@ -173,7 +211,13 @@ export default {
     let originTail = keyTail;
     let resolved = false;
     if (keyTail === "latest" || keyTail.startsWith("latest/")) {
-      const version = await latestVersion(env, bucketName);
+      let version;
+      try {
+        version = await latestVersion(env, bucketName, env.RETRY_DELAYS_MS);
+      } catch (err) {
+        if (!(err instanceof PointerUnavailable)) throw err;
+        return STORAGE_BUSY();
+      }
       if (version) {
         originTail = version + keyTail.slice("latest".length);
         resolved = true;
@@ -211,7 +255,7 @@ export default {
       if (v) originHeaders.set(h, v);
     }
 
-    const origin = await fetch(originUrl, {
+    const origin = await originFetch(originUrl, {
       method: request.method,
       headers: originHeaders,
       cf: {
@@ -219,7 +263,7 @@ export default {
         // Only cache successful responses; errors are retried at origin.
         cacheTtlByStatus: { "200-299": ttl, "304": ttl, "400-599": 0 },
       },
-    });
+    }, env.RETRY_DELAYS_MS);
 
     // Without ListBucket rights, S3 answers 403 for a missing key on a
     // public bucket. Surface both as a plain 404.
@@ -233,6 +277,9 @@ export default {
         });
       }
       return NOT_FOUND();
+    }
+    if (origin.status === 503) {
+      return STORAGE_BUSY();
     }
     if (origin.status >= 500) {
       return new Response("Upstream storage error", { status: 502, headers: TEXT });
