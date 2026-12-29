@@ -47,12 +47,11 @@ dataset = "oic_downloads"
 [analytics]
 binding = "ANALYTICS_SQL"
 
-# Optional: all-time totals. Without it, /_stats.json covers the last 90 days.
-# Create once with `npx wrangler kv namespace create oic-download-stats`,
-# then uncomment and paste the id. The daily cron rolls finished days into it.
-# [[kv_namespaces]]
-# binding = "STATS_KV"
-# id = "<oic-download-stats namespace id>"
+# All-time totals for /_stats.json: Analytics Engine keeps 3 months, so the
+# daily cron rolls every finished day into this namespace (oic-download-stats).
+[[kv_namespaces]]
+binding = "STATS_KV"
+id = "REPLACE_WITH_OIC_DOWNLOAD_STATS_ID"
 
 [triggers]
 crons = ["40 5 * * *", "0 4 * * 1"]  # daily watchers 05:40 UTC; weekly audit Monday 04:00 UTC

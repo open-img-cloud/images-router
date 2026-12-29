@@ -162,16 +162,13 @@ filename, which embeds the version, so it merges `/latest/` and
 `/<version>/` downloads of the same artifact. The endpoint queries the
 dataset through the Analytics SQL binding (`ANALYTICS_SQL`, no API token).
 
-**All-time totals (optional).** Without KV, `window` is `rolling-90d`. With
+**All-time totals.** Without KV, `window` is `rolling-90d`. With
 the `STATS_KV` namespace bound, the daily cron folds every finished UTC day
 into KV (idempotent, catches up missed days) and the endpoint adds today's
 live counts: `window` becomes `all-time`, starting 90 days before the first
-rollup. Setup, once:
-
-```sh
-npx wrangler kv namespace create oic-download-stats
-# then uncomment the [[kv_namespaces]] block in wrangler.toml with the id
-```
+rollup. The namespace is `oic-download-stats`; on a new account, create it with
+`npx wrangler kv namespace create oic-download-stats` and put its id in
+`wrangler.toml`.
 
 Ad hoc queries: Cloudflare dashboard, or the SQL API with a token holding
 *Account Analytics: Read*, e.g.
