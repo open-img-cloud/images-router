@@ -51,7 +51,7 @@ binding = "ANALYTICS_SQL"
 # daily cron rolls every finished day into this namespace (oic-download-stats).
 [[kv_namespaces]]
 binding = "STATS_KV"
-id = "REPLACE_WITH_OIC_DOWNLOAD_STATS_ID"
+id = "0352c11a3de84b8182023f96ab9f5227"
 
 [triggers]
 crons = ["40 5 * * *", "0 4 * * 1"]  # daily watchers 05:40 UTC; weekly audit Monday 04:00 UTC
